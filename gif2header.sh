@@ -1,0 +1,1 @@
+./image_to_c output.gif  > output.h
