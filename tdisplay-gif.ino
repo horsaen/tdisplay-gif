@@ -25,7 +25,26 @@ TFT_eSPI tft = TFT_eSPI();
 // -------------------------------------------------
 #define TFT_BL 4
 
-bool displayOn = true;
+// -------------------------------------------------
+// Power management
+// -------------------------------------------------
+// Pressing S1 now puts the ESP32 into DEEP SLEEP instead of just blanking
+// the screen. While "off", the chip drops from ~40-80 mA to ~10 uA, and the
+// whole board to a few mA (dominated by the onboard power LED + regulator,
+// which cannot be switched off in software). Pressing S1 again wakes the
+// chip (a full reset) and the GIF restarts from frame 0.
+//
+// Why this matters: even with the backlight off, an *awake* ESP32 keeps
+// burning tens of mA - that is what was killing the battery overnight.
+
+// 0 = wake only on button press.
+// >0 = also wake every N minutes (useful if your power source cuts off when
+//      the current draw is tiny, e.g. some USB power banks' auto-shutdown).
+#define WAKE_EVERY_MINUTES 0
+
+// Put the ST7789 controller itself to sleep before deep sleep (~1-2 mA).
+// Safe: waking from deep sleep is a full reset and setup() re-inits the panel.
+#define TFT_SLEEP_BEFORE_DEEP_SLEEP 1
 
 bool lastButtonReading = HIGH;
 bool buttonState = HIGH;
@@ -241,28 +260,61 @@ void handleButton() {
     if (reading != buttonState) {
       buttonState = reading;
 
-      // S1 is active LOW
+      // S1 is active LOW: a press sleeps the chip (goToSleep does not
+      // return, so a bounce cannot trigger it twice).
       if (buttonState == LOW) {
-
-        displayOn = !displayOn;
-
-        if (displayOn) {
-          // Turn backlight on
-          digitalWrite(TFT_BL, HIGH);
-
-          Serial.println("Display ON");
-
-        } else {
-          // Turn backlight off
-          digitalWrite(TFT_BL, LOW);
-
-          Serial.println("Display OFF");
-        }
+        goToSleep();
       }
     }
   }
 
   lastButtonReading = reading;
+}
+
+
+// -------------------------------------------------
+// Deep sleep (does not return)
+// -------------------------------------------------
+void goToSleep() {
+  Serial.println("S1 -> DEEP SLEEP");
+  Serial.flush();
+
+  // Backlight off right away, so the press gives instant feedback while
+  // we wait for release below.
+  digitalWrite(TFT_BL, LOW);
+
+  // Wait for the button to be released BEFORE sleeping: the ext1 wake
+  // condition is "GPIO35 LOW", and a held button is already LOW — the
+  // chip would wake instantly and merely look like it reset. (Timeout:
+  // a stuck button sleeps anyway -> one reset -> setup guard recovers.)
+  unsigned long t0 = millis();
+  while (digitalRead(S1_PIN) == LOW && millis() - t0 < 5000)
+    delay(10);
+
+  // The GIF loop holds an SPI transaction open (tft.startWrite) — end it
+  // before talking to the controller, or the commands below can be dropped.
+  tft.endWrite();
+
+  // LCD controller OFF + sleep
+  tft.writecommand(TFT_DISPOFF);
+#if TFT_SLEEP_BEFORE_DEEP_SLEEP
+  tft.writecommand(0x10);   // SLPIN: put the ST7789 into sleep mode
+#endif
+
+  Serial.end();             // UART off
+
+#if WAKE_EVERY_MINUTES > 0
+  esp_sleep_enable_timer_wakeup(
+    (uint64_t)WAKE_EVERY_MINUTES * 60ULL * 1000000ULL);
+#endif
+
+  // S1 is on GPIO35, an RTC-capable input. The board has a pull-up on it
+  // (that is why pinMode(INPUT) reads HIGH at rest), so a press pulls the
+  // pin LOW and wakes the chip from deep sleep.
+  esp_sleep_enable_ext1_wakeup(
+    1ULL << S1_PIN, ESP_EXT1_WAKEUP_ALL_LOW);
+
+  esp_deep_sleep_start();
 }
 
 
@@ -299,6 +351,19 @@ void setup() {
   // GIF
   // -------------------------------------------------
   gif.begin(BIG_ENDIAN_PIXELS);
+
+  // -------------------------------------------------
+  // If we woke with S1 still held, wait for release so
+  // the wake-up press is not counted as a new press.
+  // -------------------------------------------------
+  unsigned long t0 = millis();
+  while (digitalRead(S1_PIN) == LOW && millis() - t0 < 3000)
+    delay(10);
+
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1)
+    Serial.println("Woke up: S1 button");
+  else
+    Serial.println("Woke up: timer or power-on");
 }
 
 
