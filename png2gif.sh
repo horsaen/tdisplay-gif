@@ -1,1 +1,0 @@
-ffmpeg -i input.png -vf "scale=240:135:flags=lanczos" output.gif  
