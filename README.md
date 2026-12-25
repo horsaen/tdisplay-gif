@@ -19,9 +19,9 @@ An animated GIF player for the **LILYGO TTGO T-Display** (ESP32, 240×135 screen
 
 | Button | Action |
 | --- | --- |
-| **S1** | Deep sleep / wake |
-| **S2 (BOOT)** — short press | Toggle the WiFi AP on or off |
-| **S2 (BOOT)** — hold | Show or close the WiFi QR code |
+| **S2** | Deep sleep / wake |
+| **S1 (BOOT)** — short press | Toggle the WiFi AP on or off |
+| **S1 (BOOT)** — hold | Show or close the WiFi QR code |
 
 ---
 
@@ -62,8 +62,8 @@ idf.py -p /dev/ttyACM0 flash
 
 ## Uploading a GIF
 
-1. Short-press **S2 (BOOT)** to turn the AP **ON**.
-2. Hold **S2** to scan the QR code, or join the hidden open network **`tdisplay-setup`**.
+1. Short-press **S1 (BOOT)** to turn the AP **ON**.
+2. Hold **S1** to scan the QR code, or join the hidden open network **`tdisplay-setup`**.
 3. Open **`http://192.168.4.1`**, choose a `.gif` (≤ `3,145,712` bytes), and click **Upload GIF**.
 4. Playback switches automatically when the upload finishes. Short-press **S2** to turn the AP back **OFF**.
 
