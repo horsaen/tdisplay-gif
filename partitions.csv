@@ -1,0 +1,7 @@
+# Name,    Type, SubType,  Offset,   Size,     Flags
+# 4 MB flash. Raw "gifdata" partition holds a single GIF with a 16-byte header
+# (no filesystem overhead). Max GIF size = 0x300000 - 16 = 3,145,712 bytes.
+nvs,       data, nvs,      0x9000,   0x4000,
+phy_init,  data, phy,      0xd000,   0x1000,
+factory,   app,  factory,  0x10000,  0xF0000,
+gifdata,   data, 0x40,     0x100000, 0x300000,
