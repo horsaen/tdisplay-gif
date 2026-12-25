@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """
-ttgo_helper.py — image/GIF prep + C-header generator for the LILYGO TTGO T-Display
-(ESP32, ST7789 240x135, TFT_eSPI + AnimatedGIF).
+ttgo_helper.py — image/GIF prep for the LILYGO TTGO T-Display
+(ESP32, ST7789 240x135; ESP-IDF firmware, GIF uploaded over SoftAP).
 
 What it does
 ------------
 *  Loads a GIF / PNG / JPG / ... or a VIDEO (via ffmpeg) and prepares it for the
    display: resize, fit/crop, rotate/flip, reduce colors, cap fps / frame count.
-*  Shows an animated preview so you can check orientation & fit before flashing.
-*  Reports the exact flash usage (the embedded GIF is stored byte-for-byte, so
-   "GIF size" == "array size in flash") and compares it against your partition
-   budget BEFORE you flash anything.
+*  Shows an animated preview so you can check orientation & fit before upload.
+*  Reports the GIF size against the raw flash data-partition budget (the device
+   stores the uploaded GIF byte-for-byte in the "gifdata" partition) BEFORE you upload.
+   Upload via http://192.168.4.1 (SoftAP, toggle with GPIO0).
 *  "Auto-fit" walks a compression ladder (fewer colors -> lower fps -> fewer
    frames -> smaller scale) until the GIF fits the budget.
-*  Writes a drop-in .h file (const uint8_t NAME[] PROGMEM = {...};) that matches
-   the format ttgo.ino already includes.
+*  Writes a plain .gif file. Upload it on the device's web page at
+   http://192.168.4.1 (SoftAP, toggle with GPIO0) — stored in the raw gifdata partition.
 
 Usage
 -----
@@ -22,10 +22,10 @@ GUI:   python3 ttgo_helper.py            (or: python3 ttgo_helper.py gui)
        Uses the native GTK 4 GUI (ttgo_gui_gtk.py) when PyGObject is
        installed, otherwise falls back to tkinter.  TTGO_FORCE_TK=1
        forces the tkinter GUI.
-CLI:   python3 ttgo_helper.py convert in.gif                # size report only
-       python3 ttgo_helper.py convert in.gif -o out.h --name output
-       python3 ttgo_helper.py convert in.mp4 -o out.h --autofit --video-fps 10
-       python3 ttgo_helper.py info in.gif
+CLI:   python3 ttgo_helper.py convert in.gif                # -> in_out.gif next to the input
+       python3 ttgo_helper.py convert in.gif -o gif.gif     # any .gif path you like
+       python3 ttgo_helper.py convert in.mp4 -o gif.gif --autofit --video-fps 10
+       python3 ttgo_helper.py info in.gif                   # size report, writes nothing
 
 Deps:  Pillow (pip install pillow), ffmpeg (optional, only for video input).
 """
@@ -33,7 +33,6 @@ Deps:  Pillow (pip install pillow), ffmpeg (optional, only for video input).
 import argparse
 import io
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -52,35 +51,23 @@ except ImportError:
 IMAGE_EXTS = {".gif", ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff", ".ppm"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 
-DEFAULT_ARRAY_NAME = "output"
-# tdisplay-gif.ino includes "output.h" from the sketch folder — write it there.
-DEFAULT_H_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                              "output.h")
+# Raw "gifdata" data partition on the 4 MB flash (ESP-IDF partitions.csv).
+GIF_PARTITION = 0x300000  # 3,145,728 bytes (3.00 MiB)
+GIF_HEADER_SIZE = 16      # 16-byte header (magic + size + reserved)
+# Exact GIF payload capacity (no filesystem overhead).
+DEFAULT_BUDGET = GIF_PARTITION - GIF_HEADER_SIZE  # 3,145,712 bytes
 
 SCREEN_PRESETS = [
     ("240 x 135 landscape (T-Display, rotation 1)", (240, 135)),
     ("135 x 240 portrait", (135, 240)),
 ]
 
-# App-partition sizes of the common ESP32 (4 MB flash) partition schemes.
-# NOTE: the sketch + libraries also live in the app partition, so the real GIF
-# budget is partition size minus the sketch's code/static data (see below).
+# The device uploads its GIF over the SoftAP web page (http://192.168.4.1) and
+# stores it directly in the raw "gifdata" flash partition.
 BUDGET_PRESETS = [
-    ("Default partition  (1.25 MB app)", 0x140000),
-    ("Huge App           (3 MB)", 0x300000),
-    ("Max app, 4 MB flash (3.87 MB)", 0x3E0000),
+    ("gifdata default (3.00 MiB / 3,145,712 B)", DEFAULT_BUDGET),
     ("Custom (MB)", None),
 ]
-
-# Measured from real builds of ttgo.ino (default 1.25 MB partition scheme):
-#   Aug 2026 build: .text = 222,867 B + .data minus GIF array ~= 336 KB overhead
-#   Dec 2026 build (with deep-sleep code): sketch = 683,163 B total, of which
-#     344,652 B was the GIF array -> ~330 KB overhead.
-#   -> overhead ~= 340 KB, constant regardless of GIF size.
-# Adjust after each compile using the Arduino IDE's (or arduino-cli's)
-# "Sketch uses X bytes of program storage space" report:
-#   reserve_bytes = reported_total - gif_array_bytes
-CODE_RESERVE_DEFAULT_KB = 340
 
 # Compression ladder used by auto-fit. Applied cumulatively, best-quality
 # settings first.
@@ -380,7 +367,7 @@ class Result:
     def describe(self):
         fps = self.nframes / (sum(self.durations) / 1000.0) if sum(self.durations) else 0
         return (f"{self.width}x{self.height}, {self.nframes} frame(s), "
-                f"~{fps:.1f} fps, GIF = {human(self.size)} (flash usage)")
+                f"~{fps:.1f} fps, GIF = {human(self.size)}")
 
 
 def run_pipeline(src, opts):
@@ -409,36 +396,13 @@ def autofit(src, opts, budget, log=None):
 
 
 # ----------------------------------------------------------------------------
-# C header output
+# Options
 # ----------------------------------------------------------------------------
 
-def write_header(gif_bytes, array_name, result, out_path):
-    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", array_name):
-        raise ValueError(f"'{array_name}' is not a valid C identifier")
-
-    w, h = result.width, result.height
-    lines = [
-        "// Created with ttgo_helper.py",
-        "//",
-        f"// {array_name}",
-        f"// Data size = {len(gif_bytes)} bytes",
-        "//",
-        f"// GIF, Size: {w} x {h}, {result.nframes} frames",
-        "//",
-        "#ifndef PROGMEM",
-        "#define PROGMEM",
-        "#endif",
-        f"const uint8_t {array_name}[] PROGMEM = {{",
-    ]
-    for i in range(0, len(gif_bytes), 16):
-        chunk = gif_bytes[i:i + 16]
-        sep = "," if i + 16 < len(gif_bytes) else ""
-        lines.append("\t" + ",".join(f"0x{b:02X}" for b in chunk) + sep)
-    lines.append("};")
-
-    with open(out_path, "w") as f:
-        f.write("\n".join(lines) + "\n")
-    return os.path.getsize(out_path)
+def default_gif_path(source):
+    """Default output path: <input_stem>_out.gif next to the input file."""
+    stem = os.path.splitext(os.path.basename(source))[0]
+    return os.path.join(os.path.dirname(os.path.abspath(source)), stem + "_out.gif")
 
 
 def opts_from_args(args):
@@ -491,14 +455,15 @@ def cli_info(args):
     print(f"Source : {src.describe()}")
     print(f"Loop   : {'infinite' if src.loop == 0 else src.loop}")
     print()
-    eff = max(65536, args.budget - args.reserve)
+    eff = args.budget
     opts = opts_from_args(args)
     res = run_pipeline(src, opts)
+    pct = 100.0 * res.size / eff if eff > 0 else float("inf")
     print(f"Result : {res.describe()}")
-    print(f"Budget : {human(args.budget)} partition - {human(args.reserve)} reserve "
-          f"= {human(eff)} for GIF  ->  "
+    print(f"Budget : {human(eff)} GIF budget "
+          f"(raw partition {human(GIF_PARTITION)})  ->  "
           f"{'FITS' if res.size <= eff else 'TOO BIG'} "
-          f"({100.0 * res.size / eff:.1f}%)")
+          f"({pct:.1f}%)")
     if res.size > eff:
         print("         Try:  ttgo_helper.py convert ... --autofit")
 
@@ -508,11 +473,11 @@ def cli_convert(args):
     src = load_source_any(args.source, args, bg)
     print(f"Source : {src.describe()}")
 
-    eff = max(65536, args.budget - args.reserve)
+    eff = args.budget
     opts = opts_from_args(args)
     if args.autofit:
         print(f"Auto-fitting to {human(eff)} GIF budget "
-              f"({human(args.budget)} partition - {human(args.reserve)} reserve) ...")
+              f"(raw partition {human(GIF_PARTITION)}) ...")
         opts, res, history, ok = autofit(src, opts, eff)
         for label, size in history:
             print(f"  {label:<18} -> {human(size)}")
@@ -521,9 +486,9 @@ def cli_convert(args):
         res = run_pipeline(src, opts)
 
     print(f"Result : {res.describe()}")
-    pct = 100.0 * res.size / eff
-    print(f"Budget : {human(args.budget)} partition - {human(args.reserve)} reserve "
-          f"= {human(eff)} for GIF  ->  "
+    pct = 100.0 * res.size / eff if eff > 0 else float("inf")
+    print(f"Budget : {human(eff)} GIF budget "
+          f"(raw partition {human(GIF_PARTITION)})  ->  "
           f"{'FITS' if res.size <= eff else 'TOO BIG'} ({pct:.1f}%)")
 
     if args.preview_gif:
@@ -531,10 +496,11 @@ def cli_convert(args):
             f.write(res.gif_bytes)
         print(f"Preview: {args.preview_gif}")
 
-    if args.output:
-        hsize = write_header(res.gif_bytes, args.name, res, args.output)
-        print(f"Wrote  : {args.output}  (array {args.name}: {human(res.size)} flash, "
-              f"file {human(hsize)})")
+    out = args.output or default_gif_path(args.source)
+    with open(out, "wb") as f:
+        f.write(res.gif_bytes)
+    print(f"Wrote  : {out}  ({human(res.size)} GIF, {pct:.1f}% of budget) — "
+          f"upload it at http://192.168.4.1")
     return 0 if (res.size <= eff or not args.autofit) else 1
 
 
@@ -561,17 +527,17 @@ def build_cli_parser():
         p.add_argument("--video-fps", type=float, default=10)
         p.add_argument("--video-start", default=None, help="start time, e.g. 12 or 1:30")
         p.add_argument("--video-duration", default=None, help="clip length in seconds")
-        p.add_argument("--budget", type=int, default=0x140000, help="app partition size in bytes")
-        p.add_argument("--reserve", type=int, default=CODE_RESERVE_DEFAULT_KB * 1024,
-                       help="sketch code+data to subtract from the partition (default: measured 340 KB)")
+        p.add_argument("--budget", type=int, default=DEFAULT_BUDGET,
+                       help="GIF payload budget in bytes (raw gifdata partition "
+                            "0x300000 minus 16-byte header = 3,145,712 bytes)")
 
     p_info = sub.add_parser("info", help="report sizes without writing anything")
     common(p_info)
 
-    p_conv = sub.add_parser("convert", help="process and optionally write a .h")
+    p_conv = sub.add_parser("convert", help="process and write a .gif")
     common(p_conv)
-    p_conv.add_argument("-o", "--output", default=None, help="output .h path (omit = dry run)")
-    p_conv.add_argument("--name", default=DEFAULT_ARRAY_NAME, help="C array name")
+    p_conv.add_argument("-o", "--output", default=None,
+                        help="output .gif path (default: <input>_out.gif next to the input)")
     p_conv.add_argument("--autofit", action="store_true", help="compress until it fits the budget")
     p_conv.add_argument("--preview-gif", default=None, help="also save the processed GIF here")
 
@@ -657,8 +623,7 @@ def gui_main():
             self._busy = False
 
             self.src_var = tk.StringVar()
-            self.name_var = tk.StringVar(value=DEFAULT_ARRAY_NAME)
-            self.hpath_var = tk.StringVar(value=DEFAULT_H_PATH)
+            self.hpath_var = tk.StringVar(value="gif.gif")
             self.screen_var = tk.StringVar(value=SCREEN_PRESETS[0][0])
             self.fit_var = tk.StringVar(value=FIT_CHOICES[0])
             self.rotate_var = tk.StringVar(value="0")
@@ -672,8 +637,7 @@ def gui_main():
             self.frames_var = tk.StringVar(value=FRAMES_CHOICES[0])
             self.optimize_var = tk.BooleanVar(value=True)
             self.budget_var = tk.StringVar(value=BUDGET_PRESETS[0][0])
-            self.custom_budget_var = tk.StringVar(value="1.25")
-            self.reserve_var = tk.StringVar(value=str(CODE_RESERVE_DEFAULT_KB))
+            self.custom_budget_var = tk.StringVar(value="3.14")
             self.video_start_var = tk.StringVar(value="")
             self.video_dur_var = tk.StringVar(value="")
             self.video_fps_var = tk.StringVar(value="10")
@@ -745,7 +709,7 @@ def gui_main():
             tk.Checkbutton(g_color, text="optimize encoding (smaller, slower)",
                            variable=self.optimize_var).pack(anchor=tk.W, **pad)
 
-            g_budget = tk.LabelFrame(left, text="Flash budget (app partition)")
+            g_budget = tk.LabelFrame(left, text="GIF budget (raw flash)")
             g_budget.pack(fill=tk.X, pady=4)
             budget_cb = ttk.Combobox(g_budget, textvariable=self.budget_var,
                                      values=[p[0] for p in BUDGET_PRESETS],
@@ -755,17 +719,15 @@ def gui_main():
             row = tk.Frame(g_budget); row.pack(fill=tk.X, **pad)
             tk.Label(row, text="Custom MB:").pack(side=tk.LEFT)
             tk.Entry(row, textvariable=self.custom_budget_var, width=8).pack(side=tk.LEFT, padx=4)
-            row = tk.Frame(g_budget); row.pack(fill=tk.X, **pad)
-            tk.Label(row, text="Code reserve (KB):").pack(side=tk.LEFT)
-            tk.Entry(row, textvariable=self.reserve_var, width=8).pack(side=tk.LEFT, padx=4)
             self.budget_bar = ttk.Progressbar(g_budget, length=260, maximum=100)
             self.budget_bar.pack(**pad)
             self.budget_lbl = tk.Label(g_budget, text="", anchor=tk.W, justify=tk.LEFT)
             self.budget_lbl.pack(fill=tk.X, **pad)
             tk.Label(g_budget,
-                     text="Reserve = your sketch's code + static data,\n"
-                          "measured from your last build (~336 KB).\n"
-                          "Update it from the Arduino IDE compile report.",
+                     text="Budget = GIF size limit for the raw gifdata partition\n"
+                          "(0x300000 minus 16-byte header = 3,145,712 bytes).\n"
+                          "leaves room for filesystem overhead + margin.\n"
+                          "Upload the GIF at http://192.168.4.1.",
                      justify=tk.LEFT, foreground="#666").pack(anchor=tk.W, **pad)
 
             # right: preview
@@ -785,16 +747,14 @@ def gui_main():
             self.btn_process.pack(side=tk.LEFT, padx=3)
             self.btn_autofit = tk.Button(bottom, text="Auto-fit to budget", command=self.do_autofit)
             self.btn_autofit.pack(side=tk.LEFT, padx=3)
-            self.btn_write = tk.Button(bottom, text="Write .h", command=self.do_write)
+            self.btn_write = tk.Button(bottom, text="Write .gif", command=self.do_write)
             self.btn_write.pack(side=tk.LEFT, padx=3)
-            self.btn_savegif = tk.Button(bottom, text="Save .gif", command=self.do_save_gif)
+            self.btn_savegif = tk.Button(bottom, text="Save .gif…", command=self.do_save_gif)
             self.btn_savegif.pack(side=tk.LEFT, padx=3)
 
             outrow = tk.Frame(self.root)
             outrow.pack(fill=tk.X, **pad)
-            tk.Label(outrow, text="Array name:").pack(side=tk.LEFT)
-            tk.Entry(outrow, textvariable=self.name_var, width=12).pack(side=tk.LEFT, padx=4)
-            tk.Label(outrow, text="Output .h:").pack(side=tk.LEFT)
+            tk.Label(outrow, text="Output .gif:").pack(side=tk.LEFT)
             tk.Entry(outrow, textvariable=self.hpath_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
             tk.Button(outrow, text="...", command=self.browse_h).pack(side=tk.LEFT)
 
@@ -837,8 +797,8 @@ def gui_main():
 
         def browse_h(self):
             path = filedialog.asksaveasfilename(
-                title="Output .h file", defaultextension=".h",
-                initialfile="ttgo_gif.h", initialvalue=self.hpath_var.get())
+                title="Output .gif file", defaultextension=".gif",
+                initialfile="gif.gif", initialvalue=self.hpath_var.get())
             if path:
                 self.hpath_var.set(path)
 
@@ -885,7 +845,7 @@ def gui_main():
             }
 
         def budget_parts(self):
-            """Return (partition_bytes, reserve_bytes, gif_budget_bytes)."""
+            """Return the GIF size budget in bytes (raw gifdata partition minus header)."""
             base = None
             for label, val in BUDGET_PRESETS:
                 if self.budget_var.get() == label:
@@ -894,28 +854,23 @@ def gui_main():
                 try:
                     base = int(float(self.custom_budget_var.get()) * 1000 * 1000)
                 except ValueError:
-                    base = 0x140000
-            try:
-                reserve = int(float(self.reserve_var.get()) * 1024)
-            except ValueError:
-                reserve = CODE_RESERVE_DEFAULT_KB * 1024
-            return base, reserve, max(65536, base - reserve)
+                    base = DEFAULT_BUDGET
+            return base
 
         def current_budget(self):
-            return self.budget_parts()[2]
+            return self.budget_parts()
 
         def _update_budget_bar(self, used=None, budget=None):
-            base, reserve, eff = self.budget_parts()
+            eff = self.budget_parts()
             if used is None:
                 self.budget_bar["value"] = 0
                 self.budget_lbl.configure(
-                    text=f"Partition {human(base)} - reserve {human(reserve)} "
-                         f"= {human(eff)} for the GIF")
+                    text=f"GIF budget {human(eff)} "
+                         f"(raw partition {human(GIF_PARTITION)})")
                 return
             pct = 100.0 * used / eff if eff else 0
             self.budget_bar["value"] = min(100, pct)
-            txt = (f"GIF {human(used)} = {pct:.0f}% of {human(eff)} GIF budget "
-                   f"({human(base)} partition - {human(reserve)} reserve)")
+            txt = f"GIF {human(used)} = {pct:.0f}% of {human(eff)} GIF budget"
             if used > eff:
                 txt += "  — TOO BIG, use Auto-fit"
             elif pct > 90:
@@ -1051,11 +1006,11 @@ def gui_main():
                 d = os.path.dirname(path)
                 if d:
                     os.makedirs(d, exist_ok=True)
-                hsize = write_header(self.result.gif_bytes, self.name_var.get().strip(),
-                                     self.result, path)
-                self.log(f"Wrote {path}  (array '{self.name_var.get()}' = "
-                         f"{human(self.result.size)} flash, file {human(hsize)})")
-                self.log("Flash it — the .h is a drop-in replacement for the current include.")
+                with open(path, "wb") as f:
+                    f.write(self.result.gif_bytes)
+                self.log(f"Wrote {path}  ({human(self.result.size)} GIF)")
+                self.log("Upload it on the device: press GPIO0 to enable the AP, open "
+                         "http://192.168.4.1, and upload the GIF.")
             except Exception as e:
                 self.log(f"Write error: {e}")
 
@@ -1088,9 +1043,10 @@ def gui_main():
         app.show_preview(res)
         print("preview frames rendered:", len(app._photos))
         print("budget label:", app.budget_lbl.cget("text"))
-        tmp = os.path.join(tempfile.gettempdir(), "ttgo_selftest.h")
-        write_header(res.gif_bytes, "output", res, tmp)
-        print("header written:", tmp, os.path.getsize(tmp), "bytes")
+        tmp = os.path.join(tempfile.gettempdir(), "ttgo_selftest.gif")
+        with open(tmp, "wb") as f:
+            f.write(res.gif_bytes)
+        print("gif written:", tmp, os.path.getsize(tmp), "bytes")
         os.unlink(tmp)
         root.destroy()
         return 0

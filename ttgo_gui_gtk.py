@@ -34,9 +34,9 @@ except (ImportError, ValueError, RuntimeError) as e:
 
 from ttgo_helper import (
     human, load_source, video_to_source, probe_source, run_pipeline, autofit,
-    write_header, SCREEN_PRESETS, BUDGET_PRESETS, CODE_RESERVE_DEFAULT_KB,
+    SCREEN_PRESETS, BUDGET_PRESETS, DEFAULT_BUDGET, GIF_PARTITION,
     COLOR_CHOICES, FPS_CHOICES, FRAMES_CHOICES, FIT_CHOICES,
-    VIDEO_EXTS, DEFAULT_ARRAY_NAME, DEFAULT_H_PATH,
+    VIDEO_EXTS,
 )
 
 MEDIA_PATTERNS = (
@@ -231,8 +231,8 @@ class TtgoGtkApp:
         self.optimize_chk.set_active(True)
         fc_box.append(self.optimize_chk)
 
-        # -- Flash budget
-        f_budget = Gtk.Frame(label="Flash budget (app partition)")
+        # -- GIF budget (raw flash)
+        f_budget = Gtk.Frame(label="GIF budget (raw flash)")
         left.append(f_budget)
         fb_box = self._frame_box()
         f_budget.set_child(fb_box)
@@ -245,13 +245,8 @@ class TtgoGtkApp:
         b_row.append(Gtk.Label(label="Custom MB:"))
         self.custom_mb_entry = Gtk.Entry()
         self.custom_mb_entry.set_width_chars(8)
-        self.custom_mb_entry.set_text("1.25")
+        self.custom_mb_entry.set_text("3.14")
         b_row.append(self.custom_mb_entry)
-        b_row.append(Gtk.Label(label="Code reserve (KB):"))
-        self.reserve_entry = Gtk.Entry()
-        self.reserve_entry.set_width_chars(8)
-        self.reserve_entry.set_text(str(CODE_RESERVE_DEFAULT_KB))
-        b_row.append(self.reserve_entry)
         fb_box.append(b_row)
 
         self.progress = Gtk.ProgressBar.new()
@@ -264,9 +259,10 @@ class TtgoGtkApp:
         fb_box.append(self.budget_lbl)
 
         hint2 = Gtk.Label(
-            label="Reserve = your sketch's code + static data, measured from "
-                  "your last build (~340 KB). Update it from the Arduino IDE "
-                  "compile report.")
+            label="Budget = GIF size limit for the raw gifdata partition "
+                  "(0x300000 minus 16-byte header = 3,145,712 bytes on 4 MB flash). "
+                  "Press GPIO0 on the device to enable the AP, then upload at "
+                  "http://192.168.4.1.")
         hint2.set_xalign(0)
         hint2.set_wrap(True)
         hint2.add_css_class("dim-label")
@@ -300,24 +296,19 @@ class TtgoGtkApp:
         self.btn_autofit = Gtk.Button(label="Auto-fit to budget")
         self.btn_autofit.connect("clicked", self.do_autofit)
         btn_row.append(self.btn_autofit)
-        self.btn_write = Gtk.Button(label="Write .h")
+        self.btn_write = Gtk.Button(label="Write .gif")
         self.btn_write.connect("clicked", self.do_write)
         btn_row.append(self.btn_write)
-        self.btn_savegif = Gtk.Button(label="Save .gif")
+        self.btn_savegif = Gtk.Button(label="Save .gif…")
         self.btn_savegif.connect("clicked", self.save_gif)
         btn_row.append(self.btn_savegif)
         right.append(btn_row)
 
         out_row = hbox(6)
-        out_row.append(Gtk.Label(label="Array name:"))
-        self.name_entry = Gtk.Entry()
-        self.name_entry.set_width_chars(12)
-        self.name_entry.set_text(DEFAULT_ARRAY_NAME)
-        out_row.append(self.name_entry)
-        out_row.append(Gtk.Label(label="Output .h:"))
+        out_row.append(Gtk.Label(label="Output .gif:"))
         self.hpath_entry = Gtk.Entry()
         self.hpath_entry.set_hexpand(True)
-        self.hpath_entry.set_text(DEFAULT_H_PATH)
+        self.hpath_entry.set_text("gif.gif")
         out_row.append(self.hpath_entry)
         hp_browse = Gtk.Button(label="…")
         hp_browse.connect("clicked", self.browse_h)
@@ -375,7 +366,7 @@ class TtgoGtkApp:
         self.bg_hex_lbl.set_text(f"#{r:02x}{g:02x}{b:02x}")
 
     def budget_parts(self):
-        """Return (partition_bytes, reserve_bytes, gif_budget_bytes)."""
+        """Return the GIF size budget in bytes (raw gifdata partition minus header)."""
         base = None
         btxt = self.budget_cb.get_active_text() or ""
         for label, val in BUDGET_PRESETS:
@@ -385,30 +376,25 @@ class TtgoGtkApp:
             try:
                 base = int(float(self.custom_mb_entry.get_text()) * 1000 * 1000)
             except ValueError:
-                base = 0x140000
-        try:
-            reserve = int(float(self.reserve_entry.get_text()) * 1024)
-        except ValueError:
-            reserve = CODE_RESERVE_DEFAULT_KB * 1024
-        return base, reserve, max(65536, base - reserve)
+                base = DEFAULT_BUDGET
+        return base
 
     def current_budget(self):
-        return self.budget_parts()[2]
+        return self.budget_parts()
 
     def _update_budget_bar(self, used=None):
         if not hasattr(self, "progress"):  # fired during _build
             return
-        base, reserve, eff = self.budget_parts()
+        eff = self.budget_parts()
         if used is None:
             self.progress.set_fraction(0.0)
             self.budget_lbl.set_text(
-                f"Partition {human(base)} - reserve {human(reserve)} "
-                f"= {human(eff)} for the GIF")
+                f"GIF budget {human(eff)} "
+                f"(raw partition {human(GIF_PARTITION)})")
             return
         pct = 100.0 * used / eff if eff else 0
         self.progress.set_fraction(min(1.0, pct / 100.0))
-        txt = (f"GIF {human(used)} = {pct:.0f}% of {human(eff)} GIF budget "
-               f"({human(base)} partition - {human(reserve)} reserve)")
+        txt = f"GIF {human(used)} = {pct:.0f}% of {human(eff)} GIF budget"
         if used > eff:
             txt += "  — TOO BIG, use Auto-fit"
         elif pct > 90:
@@ -618,12 +604,11 @@ class TtgoGtkApp:
             d = os.path.dirname(path)
             if d:
                 os.makedirs(d, exist_ok=True)
-            name = self.name_entry.get_text().strip() or DEFAULT_ARRAY_NAME
-            hsize = write_header(self.result.gif_bytes, name, self.result, path)
-            self.log(f"Wrote {path}  (array '{name}' = "
-                     f"{human(self.result.size)} flash, file {human(hsize)})")
-            self.log("Flash it — the .h is a drop-in replacement for the "
-                     "current include.")
+            with open(path, "wb") as fh:
+                fh.write(self.result.gif_bytes)
+            self.log(f"Wrote {path}  ({human(self.result.size)} GIF)")
+            self.log("Upload it on the device: open http://192.168.4.1, "
+                     "upload the GIF (press GPIO0 on the device to enable the AP).")
         except Exception as e:
             self.log(f"Write error: {e}")
 
@@ -666,8 +651,8 @@ class TtgoGtkApp:
 
     def browse_h(self, *_):
         dlg = Gtk.FileDialog.new()
-        dlg.set_title("Output .h file")
-        dlg.set_filters(self._filter_store([("C header", ("*.h",))]))
+        dlg.set_title("Output .gif file")
+        dlg.set_filters(self._filter_store([("GIF", ("*.gif",))]))
         cur = self.hpath_entry.get_text().strip()
         if cur:
             d = os.path.dirname(cur)
@@ -737,7 +722,7 @@ def gtk_main():
         # Headless regression test: build the UI, run BOTH processing paths
         # (plain + auto-fit — the auto-fit button used to crash because a
         # bool parameter shadowed the autofit() function), verify preview
-        # scaling + header output, then exit.
+        # scaling + gif output, then exit.
         win = Gtk.Window(title="ttgo_helper (self-test)")
         win.set_default_size(900, 640)
         gui = TtgoGtkApp(win)
@@ -798,9 +783,10 @@ def gtk_main():
         print(f"autofit: {gui.result.describe()}")
         print("budget label:", gui.budget_lbl.get_text())
 
-        tmp = os.path.join(tempfile.gettempdir(), "ttgo_selftest_gtk.h")
-        write_header(gui.result.gif_bytes, "output", gui.result, tmp)
-        print("header written:", tmp, os.path.getsize(tmp), "bytes")
+        tmp = os.path.join(tempfile.gettempdir(), "ttgo_selftest_gtk.gif")
+        with open(tmp, "wb") as fh:
+            fh.write(gui.result.gif_bytes)
+        print("gif written:", tmp, os.path.getsize(tmp), "bytes")
         os.unlink(tmp)
         win.destroy()
         return 0
