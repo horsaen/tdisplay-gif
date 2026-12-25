@@ -1,134 +1,105 @@
-# TDisplay GIF
+# tdisplay-gif
 
-Display animated GIFs on the **LILYGO TTGO T-Display** (ESP32, ST7789
-240x135) — plus a Python helper that preps images/GIFs/videos, generates the
-C header, and tells you *before flashing* whether the GIF fits your flash.
-
-## What's in the box
-
-| File | Purpose |
-| --- | --- |
-| `tdisplay-gif.ino` | Arduino sketch — renders `output.h` in a loop; S1 button puts the board to deep sleep |
-| `ttgo_helper.py` | Conversion pipeline + CLI + tkinter fallback GUI |
-| `ttgo_gui_gtk.py` | GTK 4 GUI (picked automatically when PyGObject is installed) |
-| `output.h` | Generated GIF header — **gitignored**, create it with the helper |
-
-## Requirements
-
-- Arduino IDE (or `arduino-cli`) with the **ESP32** core, plus the
-  **TFT_eSPI** and **AnimatedGIF** libraries. TFT_eSPI needs the standard
-  ST7789 240x135 T-Display setup.
-- Python 3 with **Pillow** (`pip install pillow`). **ffmpeg** is optional
-  (only for video → GIF conversion).
-- GTK GUI (optional): `python3-gi` + GTK 4 typelibs, e.g.
-  `sudo apt install python3-gi gir1.2-gtk-4.0`.
-
-## Quick start
-
-1. Prep your GIF and write the header next to the sketch:
-
-   ```bash
-   python3 ttgo_helper.py convert your.gif --autofit
-   ```
-
-   `--autofit` compresses until the GIF fits the selected flash budget;
-   without it the GIF is written as-is. The header lands in `output.h` in
-   this folder — the sketch includes it from here, so nothing else to wire
-   up.
-
-2. Open `tdisplay-gif.ino` in the Arduino IDE, pick your board, upload.
-
-### Partition scheme
-
-The sketch **and** the GIF live in the app partition, not the whole 4 MB
-flash:
-
-| Scheme | App size | GIF budget (after ~340 KB code) |
-| --- | --- | --- |
-| Default | 1.25 MB | ~940 KB |
-| Huge App | 3 MB | ~2.66 MB |
-
-Use **Huge App** (Tools → Partition Scheme) for big/long GIFs — the first
-upload after changing the scheme erases flash. Otherwise stick with Default
-and let `--autofit` keep you inside the budget.
-
-## Helper GUI
-
-```bash
-python3 ttgo_helper.py            # or: python3 ttgo_helper.py gui
-```
-
-The GUI is **GTK 4** (`ttgo_gui_gtk.py`) when PyGObject is installed —
-native look on Linux desktops. Without PyGObject it falls back to the
-tkinter GUI; `TTGO_FORCE_TK=1` forces tkinter. Both share the same
-processing core, so results are byte-identical.
-
-1. **Browse** a GIF / PNG / JPG / BMP / WEBP / TIFF, or a video (mp4/mov/mkv/...).
-2. Pick screen orientation, fit mode (letterbox / crop / stretch), rotate/flip.
-3. Reduce size: fewer colors, FPS cap, max frame count, dithering off,
-   global palette.
-4. **Process** → animated preview, scaled to fill the preview pane (re-fits
-   when you resize the window) + exact flash usage bar
-   (partition size − code reserve = GIF budget).
-   On tiling WMs (i3) the window opens in a narrow slot — float it
-   (Mod+Shift+Space) for a bigger preview.
-5. **Auto-fit to budget** walks a compression ladder (128 colors → 64 → lower
-   fps → fewer frames → 50% scale...) until it fits; winning settings are shown
-   in the UI.
-6. **Write .h** → drop-in header, default `output.h` next to the sketch
-   (same folder as this README).
-
-The GIF is embedded byte-for-byte, so **"GIF size" == "flash usage"**.
-
-## CLI
-
-```bash
-# size report only (no files written)
-python3 ttgo_helper.py info my.gif
-
-# convert + write header
-python3 ttgo_helper.py convert my.gif -o out.h --name output
-
-# video -> GIF, auto-compress until it fits the budget
-python3 ttgo_helper.py convert clip.mp4 -o out.h --autofit \
-    --video-fps 10 --video-start 1:30 --video-duration 4
-
-# keep a preview GIF next to the header
-python3 ttgo_helper.py convert my.gif -o out.h --preview-gif preview.gif
-```
-
-Useful flags: `--colors 64`, `--fps 8`, `--max-frames 48`, `--rotate 90`,
-`--flip-h`, `--fit "crop (fill)"`, `--dither`, `--budget <bytes>`,
-`--reserve <bytes>`.
-
-## Flash budget
-
-The budget model mirrors reality:
-
-```
-GIF budget = app partition size − sketch code/static data
-```
-
-- Code reserve default: **340 KB**, measured from real builds of this sketch.
-- Update the reserve after each compile:
-  `reserve_bytes = reported "Sketch uses X bytes" − gif_array_bytes`.
-
-If linking fails with "region ... overflowed", lower the reserve or switch to
-a bigger partition scheme (`--budget 0x300000` for Huge App).
-
-## Power management
-
-`tdisplay-gif.ino` uses the S1 button (GPIO35) for **deep sleep**:
-
-- Press S1 → backlight off, LCD controller sleep, UART off →
-  `esp_deep_sleep_start()` (~10 µA chip; a few mA total board, dominated by
-  the power LED + regulator, which cannot be switched off in software).
-- Press S1 again → wake (full reset), GIF restarts from frame 0.
-- Optional periodic wake: `#define WAKE_EVERY_MINUTES 5` — useful if your
-  power bank auto-shuts-off at low current draw.
-- Holding S1 while it sleeps would re-wake instantly, so the sketch blanks
-  the screen on press and waits for release before sleeping; the wake press
-  is likewise not counted as a new press.
+An animated GIF player for the **LILYGO TTGO T-Display** (ESP32, 240×135 screen). Upload GIFs straight over WiFi from a browser, no reflashing needed.
 
 ---
-Header format compatible with [image_to_c](https://github.com/bitbank2/image_to_c), thanks to bitbank2.
+
+## Features
+
+- Smooth, seamless-looping GIF playback
+- Upload GIFs over WiFi from a built-in web page (up to ~3 MB)
+- Hidden WiFi access point with a scannable QR code on the screen
+- Live upload progress bar on both the browser and the display
+- Deep sleep support to save battery
+- Helper app & CLI to convert and resize images, GIFs, and videos
+
+---
+
+## Controls
+
+| Button | Action |
+| --- | --- |
+| **S1** | Deep sleep / wake |
+| **S2 (BOOT)** — short press | Toggle the WiFi AP on or off |
+| **S2 (BOOT)** — hold | Show or close the WiFi QR code |
+
+---
+
+## Helper Tools
+
+Convert and resize images, GIFs, or videos to fit the screen and storage limit:
+
+```bash
+pip install pillow        # ffmpeg optional for video -> GIF
+# GTK 4 GUI optional: python3-gi + GTK 4 typelibs
+
+# Launch GUI (GTK 4 if available, otherwise tkinter)
+python3 ttgo_helper.py
+
+# CLI info / convert / auto-fit
+python3 ttgo_helper.py info input.gif
+python3 ttgo_helper.py convert input.gif -o out.gif --autofit
+python3 ttgo_helper.py convert clip.mp4 -o out.gif --autofit --video-fps 10 --video-duration 4
+```
+
+---
+
+## Build & Flash
+
+Requires **ESP-IDF 6.1** (`source /opt/esp-idf/export.sh`).
+
+```bash
+idf.py build
+
+# First time flashing (or after changing partitions.csv):
+idf.py -p /dev/ttyACM0 erase-flash flash
+
+# Subsequent flashes:
+idf.py -p /dev/ttyACM0 flash
+```
+
+---
+
+## Uploading a GIF
+
+1. Short-press **S2 (BOOT)** to turn the AP **ON**.
+2. Hold **S2** to scan the QR code, or join the hidden open network **`tdisplay-setup`**.
+3. Open **`http://192.168.4.1`**, choose a `.gif` (≤ `3,145,712` bytes), and click **Upload GIF**.
+4. Playback switches automatically when the upload finishes. Short-press **S2** to turn the AP back **OFF**.
+
+## Flash Layout (4 MB)
+
+Defined in [`partitions.csv`](partitions.csv):
+
+| Partition | Offset | Size | Purpose |
+| --- | --- | --- | --- |
+| `nvs` | `0x9000` | `0x4000` (16 KB) | System / WiFi storage |
+| `phy_init` | `0xd000` | `0x1000` (4 KB) | RF calibration |
+| `factory` | `0x10000` | `0xF0000` (960 KB) | Firmware |
+| `gifdata` | `0x100000` | `0x300000` (3.00 MiB) | Stored GIF (max `3,145,712` B after 16-byte header) |
+
+---
+
+## Notes
+
+### ST7789 display fix (ESP-IDF vs `TFT_eSPI`)
+During the port from `legacy/tdisplay-gif.ino`, the display initially showed slow refresh lines and then 4 panes sheared at a 45° angle. Host-side testing confirmed `AnimatedGIF` and `GIFDraw` were clean (`240×135`, `iX=0`, `iW=240`). The fixes were in `main/lcd_panel.c`:
+
+1. Switched from `SPI2_HOST` (40 MHz) to **`SPI3_HOST` (VSPI, 26 MHz)** to match the T-Display's `SCK=18` / `CS=5` IOMUX pins and stay within the ESP32 GPIO-matrix limit for `MOSI=19`.
+2. Raised `max_transfer_sz` from `16 KB` to `LCD_W * LCD_H * 2` (`64,800` B) so each frame transmits in a single DMA transfer instead of 4 chunks.
+3. Added the `TFT_eSPI` `ST7789_Init.h` power/porch/timing registers (`PORCTRL`, `GCTRL`, `VCOMS`, `LCMCTRL`, `VDVVRHEN`, `VRHS`, `VDVS`, `FRCTRL2`, `PWCTRL1`, `NORON`) before `DISPON`.
+
+### Regenerating the QR bitmap
+If you change `WIFI_AP_SSID` in `main/wifi_ap.h`, regenerate `main/ap_qr.h` with `pip install qrcode`:
+
+```bash
+python3 -c '
+import qrcode
+payload = "WIFI:T:nopass;S:tdisplay-setup;H:true;;"
+qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L, box_size=1, border=0)
+qr.add_data(payload); qr.make(fit=True)
+mat = qr.get_matrix(); n = len(mat); rb = (n + 7) // 8
+rows = [", ".join(f"0x{sum((1<<(7-b)) for b in range(8) if k*8+b<n and r[k*8+b]):02X}" for k in range(rb)) for r in mat]
+open("main/ap_qr.h","w").write(f"// {payload}\n#pragma once\n#include <stdint.h>\n#define AP_QR_SIZE {n}\n#define AP_QR_ROW_BYTES {rb}\nstatic const uint8_t ap_qr_bits[AP_QR_SIZE*AP_QR_ROW_BYTES] = {{\n    " + ",\n    ".join(rows) + ",\n};\n")
+'
+```
